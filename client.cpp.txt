@@ -1,0 +1,101 @@
+// client.cpp
+// Interactive client for the DND server over TCP sockets.
+// Build: g++ -std=gnu++17 -O2 -Wall -Wextra -pedantic -o dnd_client client.cpp
+// Run  : ./dnd_client 127.0.0.1 5555
+ 
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+ 
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+ 
+using namespace std;
+ 
+static int connect_to(const string& host, uint16_t port){
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if(fd<0){ perror("socket"); exit(1); }
+ 
+    sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_port=htons(port);
+ 
+    if(inet_pton(AF_INET, host.c_str(), &addr.sin_addr)<=0){
+        // DNS fallback
+        hostent* he = gethostbyname(host.c_str());
+        if(!he){ cerr<<"Invalid host: "<<host<<"\n"; exit(1); }
+        memcpy(&addr.sin_addr, he->h_addr, he->h_length);
+    }
+    if(connect(fd,(sockaddr*)&addr,sizeof(addr))<0){ perror("connect"); exit(1); }
+    return fd;
+}
+ 
+static bool recv_line(int fd, string& out){
+    out.clear(); char ch; ssize_t n;
+    while(true){
+        n = recv(fd,&ch,1,0);
+        if(n==0) return false;           // closed
+        if(n<0){ if(errno==EINTR) continue; perror("recv"); return false; }
+        if(ch=='\n') break; else out.push_back(ch);
+    }
+    return true;
+}
+ 
+static void read_until_END(int fd){
+    string line;
+    while(true){
+        if(!recv_line(fd,line)){ cerr<<"[!] Server closed.\n"; exit(1); }
+        if(line=="END") break;
+        cout << line << "\n";
+    }
+}
+ 
+int main(int argc, char* argv[]){
+    string host="127.0.0.1"; uint16_t port=5555;
+    if(argc>=2) host=argv[1];
+    if(argc>=3) port=static_cast<uint16_t>(stoi(argv[2]));
+ 
+    int fd = connect_to(host,port);
+ 
+    // banner
+    read_until_END(fd);
+ 
+    auto send_cmd = [&](const string& cmd){
+        string out = cmd + "\n";
+        if(send(fd,out.c_str(),(int)out.size(),0)<0){ perror("send"); exit(1); }
+        read_until_END(fd);
+    };
+ 
+    cout << "Type HELP to see commands. QUIT to exit.\n";
+    while(true){
+        cout << "> ";
+        string cmd;
+        if(!getline(cin,cmd)) break;
+        if(cmd.empty()) continue;
+ 
+        string upper=cmd; for(char& c: upper) c=toupper((unsigned char)c);
+        if(upper=="HELP"){
+            cout <<
+                "Commands:\n"
+                "  CONNECT <user>\n"
+                "  DISCONNECT <user>\n"
+                "  ACTIVATE <user> <GLOBAL|SELECTIVE>\n"
+                "  DEACTIVATE <user>\n"
+                "  ADD_BLOCK <user> <number>\n"
+                "  REMOVE_BLOCK <user> <number>\n"
+                "  CALL <fromNumber> <toUser>\n"
+                "  STATUS <user>\n"
+                "  QUIT\n";
+            continue;
+        }
+        send_cmd(cmd);
+        if(upper=="QUIT") break;
+    }
+ 
+    close(fd);
+    return 0;
+}

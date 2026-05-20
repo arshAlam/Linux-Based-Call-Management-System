@@ -1,0 +1,321 @@
+// server.cpp
+// Simple DND server over TCP sockets with TXT files as storage.
+// Commands: CONNECT, DISCONNECT, ACTIVATE, DEACTIVATE, ADD_BLOCK, REMOVE_BLOCK, CALL, STATUS, QUIT
+// Build: g++ -std=gnu++17 -O2 -Wall -Wextra -pedantic -o dnd_server server.cpp
+// Run  : ./dnd_server 5555
+ 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <unistd.h>
+ 
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+ 
+using namespace std;
+ 
+/* --------------------------- Helpers --------------------------- */
+static inline string trim(const string& s){
+    size_t i=0,j=s.size();
+    while(i<j && isspace((unsigned char)s[i])) ++i;
+    while(j>i && isspace((unsigned char)s[j-1])) --j;
+    return s.substr(i,j-i);
+}
+static inline string upper(string s){ for(char& c: s) c = toupper((unsigned char)c); return s; }
+ 
+static const string USERS_FILE = "users.txt";       // user,connected(0/1)
+static const string DND_FILE   = "dnd.txt";         // user,status(NONE|GLOBAL|SELECTIVE)
+static const string SEL_FILE   = "selective.txt";   // user,blocked_number
+static const string LOG_FILE   = "server.log";
+ 
+/* --------------------------- Storage --------------------------- */
+struct DB {
+    unordered_map<string,bool> usersConnected;
+    unordered_map<string,string> dndStatus;
+    unordered_map<string,unordered_set<string>> selectiveBlocked;
+ 
+    void ensureFileExists(const string& path) {
+        ofstream(path, ios::app).close();
+    }
+    void load() {
+        ensureFileExists(USERS_FILE);
+        ensureFileExists(DND_FILE);
+        ensureFileExists(SEL_FILE);
+ 
+        // users
+        {
+            ifstream in(USERS_FILE);
+            string line;
+            while(getline(in,line)){
+                line=trim(line);
+                if(line.empty()||line[0]=='#') continue;
+                auto pos=line.find(',');
+                if(pos==string::npos) continue;
+                string u=trim(line.substr(0,pos));
+                string c=trim(line.substr(pos+1));
+                if(!u.empty()) usersConnected[u]=(c=="1");
+            }
+        }
+        // dnd
+        {
+            ifstream in(DND_FILE);
+            string line;
+            while(getline(in,line)){
+                line=trim(line);
+                if(line.empty()||line[0]=='#') continue;
+                auto pos=line.find(',');
+                if(pos==string::npos) continue;
+                string u=trim(line.substr(0,pos));
+                string s=upper(trim(line.substr(pos+1)));
+                if(s!="NONE" && s!="GLOBAL" && s!="SELECTIVE") s="NONE";
+                if(!u.empty()) dndStatus[u]=s;
+            }
+        }
+        // selective
+        {
+            ifstream in(SEL_FILE);
+            string line;
+            while(getline(in,line)){
+                line=trim(line);
+                if(line.empty()||line[0]=='#') continue;
+                auto pos=line.find(',');
+                if(pos==string::npos) continue;
+                string u=trim(line.substr(0,pos));
+                string n=trim(line.substr(pos+1));
+                if(!u.empty() && !n.empty()) selectiveBlocked[u].insert(n);
+            }
+        }
+    }
+ 
+    void saveUsers(){
+        ofstream out(USERS_FILE);
+        out << "# user,connected(0/1)\n";
+        for(auto& kv: usersConnected) out << kv.first << "," << (kv.second? "1":"0") << "\n";
+    }
+    void saveDND(){
+        ofstream out(DND_FILE);
+        out << "# user,status(NONE|GLOBAL|SELECTIVE)\n";
+        for(auto& kv: dndStatus) out << kv.first << "," << kv.second << "\n";
+    }
+    void saveSelective(){
+        ofstream out(SEL_FILE);
+        out << "# user,blocked_number\n";
+        for(auto& kv: selectiveBlocked)
+            for(const auto& num: kv.second) out << kv.first << "," << num << "\n";
+    }
+    void flush() { saveUsers(); saveDND(); saveSelective(); }
+ 
+    void ensureDefaults(const string& user){
+        if(!usersConnected.count(user)) usersConnected[user]=false;
+        if(!dndStatus.count(user))     dndStatus[user]="NONE";
+        if(!selectiveBlocked.count(user)) selectiveBlocked[user] = {};
+    }
+};
+ 
+/* --------------------------- Logging --------------------------- */
+void logLine(const string& msg){
+    // simple timestamp-less log for clarity
+    ofstream(LOG_FILE, ios::app) << msg << "\n";
+    cerr << "[LOG] " << msg << "\n"; // show on server console too
+}
+ 
+/* --------------------------- Protocol --------------------------- */
+// A command is one line: WORD [args...]
+// Server responds with one or more lines ending with "END"
+ 
+struct Server {
+    int listen_fd = -1;
+    uint16_t port;
+    DB db;
+    unordered_map<int,string> inbuf; // socket -> partial line buffer
+ 
+    explicit Server(uint16_t p):port(p){}
+ 
+    void start() {
+        db.load();
+        setupListener();
+        logLine("Server listening on port " + to_string(port));
+        loop();
+    }
+ 
+    void setupListener() {
+        listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if(listen_fd<0){ perror("socket"); exit(1); }
+        int yes=1; setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=INADDR_ANY; addr.sin_port=htons(port);
+        if(bind(listen_fd,(sockaddr*)&addr,sizeof(addr))<0){ perror("bind"); exit(1); }
+        if(listen(listen_fd,16)<0){ perror("listen"); exit(1); }
+    }
+ 
+    void loop(){
+        fd_set master, readfds;
+        FD_ZERO(&master);
+        FD_SET(listen_fd,&master);
+        int fdmax = listen_fd;
+ 
+        while(true){
+            readfds = master;
+            int rv = select(fdmax+1,&readfds,nullptr,nullptr,nullptr);
+            if(rv<0){ if(errno==EINTR) continue; perror("select"); break; }
+ 
+            for(int fd=0; fd<=fdmax; ++fd){
+                if(!FD_ISSET(fd,&readfds)) continue;
+ 
+                if(fd==listen_fd){
+                    sockaddr_in cli{}; socklen_t len=sizeof(cli);
+                    int cfd = accept(listen_fd,(sockaddr*)&cli,&len);
+                    if(cfd<0){ perror("accept"); continue; }
+                    FD_SET(cfd,&master);
+                    fdmax = max(fdmax,cfd);
+                    inbuf[cfd] = "";
+                    sendLine(cfd,"OK Connected to DND server");
+                    sendLine(cfd,"END");
+                    logLine("Client connected fd="+to_string(cfd));
+                } else {
+                    char buf[1024];
+                    ssize_t n = recv(fd,buf,sizeof(buf),0);
+                    if(n<=0){
+                        logLine("Client disconnected fd="+to_string(fd));
+                        close(fd); FD_CLR(fd,&master); inbuf.erase(fd);
+                        continue;
+                    }
+                    inbuf[fd].append(buf,n);
+                    processBuffer(fd);
+                }
+            }
+        }
+    }
+ 
+    void processBuffer(int fd){
+        string& acc = inbuf[fd];
+        size_t pos;
+        while((pos = acc.find('\n')) != string::npos){
+            string line = trim(acc.substr(0,pos));
+            acc.erase(0,pos+1);
+            if(line.empty()) continue;
+            handleCommand(fd,line);
+        }
+    }
+ 
+    void sendLine(int fd, const string& s){
+        string out = s + "\n";
+        send(fd,out.c_str(),(int)out.size(),0);
+    }
+ 
+    vector<string> splitWords(const string& s){
+        vector<string> t; string w; istringstream iss(s);
+        while(iss>>w) t.push_back(w);
+        return t;
+    }
+ 
+    void handleCommand(int fd, const string& line){
+        logLine("CMD fd="+to_string(fd)+": "+line);
+        auto t = splitWords(line);
+        if(t.empty()){ sendLine(fd,"ERR Empty"); sendLine(fd,"END"); return; }
+        string cmd = upper(t[0]);
+ 
+        auto need=[&](size_t n){ if(t.size()<n){ sendLine(fd,"ERR Insufficient args"); sendLine(fd,"END"); return false; } return true; };
+ 
+        if(cmd=="QUIT"){
+            sendLine(fd,"OK Bye");
+            sendLine(fd,"END");
+            return; // client may close
+        }
+        else if(cmd=="CONNECT"){
+            if(!need(2)) return;
+            string user=t[1]; db.ensureDefaults(user);
+            if(db.usersConnected[user]){ sendLine(fd,"ERR Already connected"); sendLine(fd,"END"); return; }
+            db.usersConnected[user]=true; db.flush();
+            sendLine(fd,"OK Connected"); sendLine(fd,"END");
+        }
+        else if(cmd=="DISCONNECT"){
+            if(!need(2)) return;
+            string user=t[1]; db.ensureDefaults(user);
+            if(!db.usersConnected[user]){ sendLine(fd,"ERR Not connected"); sendLine(fd,"END"); return; }
+            db.usersConnected[user]=false; db.flush();
+            sendLine(fd,"OK Disconnected"); sendLine(fd,"END");
+        }
+        else if(cmd=="ACTIVATE"){
+            if(!need(3)) return;
+            string user=t[1]; string mode=upper(t[2]); db.ensureDefaults(user);
+            if(mode!="GLOBAL" && mode!="SELECTIVE"){ sendLine(fd,"ERR Invalid mode"); sendLine(fd,"END"); return; }
+            if(!db.usersConnected[user]){ sendLine(fd,"ERR User not connected"); sendLine(fd,"END"); return; }
+            if(db.dndStatus[user]!="NONE"){ sendLine(fd,string("ERR DND already active (")+db.dndStatus[user]+")"); sendLine(fd,"END"); return; }
+            db.dndStatus[user]=mode; db.flush();
+            sendLine(fd,string("OK DND activated: ")+mode); sendLine(fd,"END");
+        }
+        else if(cmd=="DEACTIVATE"){
+            if(!need(2)) return;
+            string user=t[1]; db.ensureDefaults(user);
+            if(!db.usersConnected[user]){ sendLine(fd,"ERR User not connected"); sendLine(fd,"END"); return; }
+            if(db.dndStatus[user]=="NONE"){ sendLine(fd,"ERR No DND active"); sendLine(fd,"END"); return; }
+            string prev=db.dndStatus[user]; db.dndStatus[user]="NONE"; db.flush();
+            sendLine(fd,string("OK DND deactivated (was ")+prev+")"); sendLine(fd,"END");
+        }
+        else if(cmd=="ADD_BLOCK"){
+            if(!need(3)) return;
+            string user=t[1]; string num=t[2]; db.ensureDefaults(user);
+            if(!db.usersConnected[user]){ sendLine(fd,"ERR User not connected"); sendLine(fd,"END"); return; }
+            db.selectiveBlocked[user].insert(num); db.flush();
+            sendLine(fd,"OK Added to selective block list"); sendLine(fd,"END");
+        }
+        else if(cmd=="REMOVE_BLOCK"){
+            if(!need(3)) return;
+            string user=t[1]; string num=t[2]; db.ensureDefaults(user);
+            size_t e=db.selectiveBlocked[user].erase(num); db.flush();
+            if(e){ sendLine(fd,"OK Removed"); } else { sendLine(fd,"ERR Not found"); }
+            sendLine(fd,"END");
+        }
+        else if(cmd=="CALL"){
+            if(!need(3)) return;
+            string from=t[1]; string to=t[2]; db.ensureDefaults(to);
+            string mode=db.dndStatus[to];
+            if(mode=="NONE")      { sendLine(fd,"OK Call ALLOWED (no DND)"); }
+            else if(mode=="GLOBAL"){ sendLine(fd,"OK Call BLOCKED (GLOBAL)"); }
+            else { // SELECTIVE
+                auto& blk=db.selectiveBlocked[to];
+                if(blk.count(from)) sendLine(fd,"OK Call BLOCKED (SELECTIVE)");
+                else                sendLine(fd,"OK Call ALLOWED (not blocked)");
+            }
+            sendLine(fd,"END");
+        }
+        else if(cmd=="STATUS"){
+            if(!need(2)) return;
+            string user=t[1]; db.ensureDefaults(user);
+            sendLine(fd,string("OK Status for ")+user+":");
+            sendLine(fd,string("Connected: ")+(db.usersConnected[user]?"YES":"NO"));
+            sendLine(fd,string("DND: ")+db.dndStatus[user]);
+            if(db.dndStatus[user]=="SELECTIVE"){
+                if(db.selectiveBlocked[user].empty()) sendLine(fd,"Blocked numbers: (none)");
+                else {
+                    sendLine(fd,"Blocked numbers:");
+                    for(auto& n: db.selectiveBlocked[user]) sendLine(fd,string("  - ")+n);
+                }
+            }
+            sendLine(fd,"END");
+        }
+        else {
+            sendLine(fd,"ERR Unknown command"); sendLine(fd,"END");
+        }
+    }
+};
+ 
+int main(int argc, char* argv[]){
+    uint16_t port = 5555;
+    if(argc>=2) port = static_cast<uint16_t>(stoi(argv[1]));
+    Server s(port);
+    s.start();
+    return 0;
+}
+ 

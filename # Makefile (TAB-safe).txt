@@ -1,0 +1,21 @@
+# Makefile (TAB-safe)
+.RECIPEPREFIX := >
+CXX      := g++
+CXXFLAGS := -std=gnu++17 -O2 -Wall -Wextra -pedantic
+ 
+all: dnd_server dnd_client
+ 
+dnd_server: server.cpp
+> $(CXX) $(CXXFLAGS) $< -o $@
+ 
+dnd_client: client.cpp
+> $(CXX) $(CXXFLAGS) $< -o $@
+ 
+run-server: dnd_server
+> ./dnd_server $(PORT)
+ 
+run-client: dnd_client
+> ./dnd_client $(HOST) $(PORT)
+ 
+clean:
+> rm -f dnd_server dnd_client *.o
